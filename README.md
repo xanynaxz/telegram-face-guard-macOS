@@ -1,3 +1,5 @@
+# 8 чудо вайбкодинга
+
 # Telegram Face Guard
 
 Локальная проверка лица при запуске Telegram на Mac. Проверено на Apple Silicon с Python 3.9 из Command Line Tools. Хеши пакетов в requirements.txt рассчитаны на эту платформу. Для первой установки нужен интернет.
