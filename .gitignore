@@ -1,0 +1,17 @@
+*
+!/.gitignore
+!/.env.example
+!/README.md
+!/requirements.txt
+!/Agent.swift
+!/Capture.swift
+!/Common.swift
+!/Interface.swift
+!/GuardWindow.swift
+!/main.swift
+!/Info.plist
+!/guard
+!/enroll.py
+!/face.py
+!/test_engine.py
+!/Запустить Guard.command

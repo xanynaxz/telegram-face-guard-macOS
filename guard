@@ -1,0 +1,195 @@
+#!/usr/bin/python3
+import fcntl
+import hashlib
+import plistlib
+import os
+import ctypes
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+os.umask(0o077)
+src = Path(__file__).resolve().parent
+build = src / "build"
+home = Path.home()
+root = home / "Library/Application Support/Telegram Guard"
+app = root / "Telegram Guard.app"
+binary = app / "Contents/MacOS/TelegramGuard"
+label = "local.telegram-guard"
+plist = home / f"Library/LaunchAgents/{label}.plist"
+domain = f"gui/{os.getuid()}"
+job = f"{domain}/{label}"
+log = home / "Library/Logs/telegram-guard.log"
+photos = log.with_name("telegram-guard-failures")
+models = {
+    "sface": ("face_recognition_sface/face_recognition_sface_2021dec.onnx", "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"),
+    "yunet": ("face_detection_yunet/face_detection_yunet_2023mar.onnx", "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"),
+}
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def job_info():
+    return subprocess.run(["/bin/launchctl", "print", job], capture_output=True, text=True)
+
+
+def prepare():
+    bundle = build / app.name
+    exe = bundle / "Contents/MacOS/TelegramGuard"
+    res = bundle / "Contents/Resources"
+    for folder in [exe.parent, res, build / "assets", build / "wheels"]:
+        folder.mkdir(parents=True, exist_ok=True)
+    for name, (path, digest) in models.items():
+        target = build / "assets" / (name + ".onnx")
+        if not target.exists():
+            run("/usr/bin/curl", "-fsSL", "--retry", "2", "-o", target.with_suffix(".part"),
+                "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/" + path)
+            target.with_suffix(".part").replace(target)
+        if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+            raise SystemExit(f"Контрольная сумма не совпала: {target}")
+        shutil.copyfile(target, res / target.name)
+    wheels = build / "wheels"
+    if not all(list(wheels.glob(p)) for p in ["numpy-1.26.4-*.whl", "opencv_python_headless-4.11.0.86-*.whl"]):
+        run("/usr/bin/python3", "-m", "pip", "download", "--only-binary=:all:", "--dest", wheels,
+            "--require-hashes", "-r", src / "requirements.txt")
+    shutil.copyfile(src / "face.py", res / "face.py")
+    shutil.copyfile(src / "Info.plist", bundle / "Contents/Info.plist")
+    run("/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-module-cache-path", build / "swift-cache",
+        *(src / name for name in ["Common.swift", "Capture.swift", "Agent.swift", "GuardWindow.swift", "Interface.swift", "main.swift"]), "-o", exe)
+    # Documents can be managed by File Provider, which attaches FinderInfo.
+    # Sign a clean copy on a local filesystem and verify it before installation.
+    with tempfile.TemporaryDirectory() as staging:
+        staged = Path(staging) / app.name
+        shutil.copytree(bundle, staged, copy_function=shutil.copy)
+        subprocess.run(["/usr/bin/xattr", "-d", "com.apple.FinderInfo", staged], stderr=subprocess.DEVNULL)
+        run("/usr/bin/codesign", "--force", "--sign", "-", staged)
+        run("/usr/bin/codesign", "--verify", "--strict", staged)
+        run(staged / "Contents/MacOS/TelegramGuard", "selftest")
+    return bundle
+
+
+def stage_app(bundle, staged):
+    shutil.copytree(bundle, staged, copy_function=shutil.copy)
+    subprocess.run(["/usr/bin/xattr", "-d", "com.apple.FinderInfo", staged], stderr=subprocess.DEVNULL)
+    run("/usr/bin/codesign", "--force", "--sign", "-", staged)
+    for item in [staged, *staged.rglob("*")]:
+        item.chmod(0o700 if item.is_dir() or item == staged / "Contents/MacOS/TelegramGuard" else 0o600)
+    run("/usr/bin/codesign", "--verify", "--strict", staged)
+
+
+def install(report=True):
+    if root.exists() or plist.exists():
+        if binary.exists() and (root / "venv/bin/python3").exists():
+            bundle = prepare()
+            with tempfile.TemporaryDirectory(dir=root) as folder:
+                staged = Path(folder) / app.name
+                stage_app(bundle, staged)
+                run(root / "venv/bin/python3", "-I", "-B", src / "test_engine.py", staged / "Contents/Resources")
+                # Atomic exchange keeps the original package in staging until verified.
+                libc = ctypes.CDLL(None, use_errno=True)
+                if libc.renamex_np(os.fsencode(staged), os.fsencode(app), 2):
+                    raise OSError(ctypes.get_errno(), "Не удалось обновить пакет")
+            if not job_info().returncode:
+                run("/bin/launchctl", "kill", "SIGTERM", job)
+            if report:
+                status()
+            return
+        raise SystemExit("Найдена неполная установка. Проверьте каталоги перед удалением через uninstall.")
+    bundle = prepare()
+    root.mkdir(mode=0o700, parents=True)
+    try:
+        run("/usr/bin/python3", "-m", "venv", root / "venv")
+        py = root / "venv/bin/python3"
+        run(py, "-m", "pip", "install", "--disable-pip-version-check", "--no-index", "--find-links",
+            build / "wheels", "--require-hashes", "-r", src / "requirements.txt")
+        stage_app(bundle, app)
+        # Exercise the installed worker and both models before registering launchd.
+        run(py, "-I", "-B", src / "test_engine.py", app / "Contents/Resources")
+    except BaseException:
+        shutil.rmtree(root)
+        raise
+    if not report:
+        return
+    print("Пакет установлен. Для включения LaunchAgent выполните ./guard enroll.", flush=True)
+    status()
+
+
+def start():
+    # Serialize setup across copies of the launcher for this user.
+    lock_dir = Path(tempfile.gettempdir()) / f"telegram-guard-{os.getuid()}"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    with (lock_dir / "start.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Первый запуск уже открыт.")
+            return
+        installed_info = app / "Contents/Info.plist"
+        current = False
+        if installed_info.exists() and binary.is_file() and (root / "venv/bin/python3").is_file():
+            with installed_info.open("rb") as installed, (src / "Info.plist").open("rb") as release:
+                current = plistlib.load(installed)["CFBundleVersion"] == plistlib.load(release)["CFBundleVersion"]
+        if not current:
+            print("Подготовка Telegram Guard. Загружаются модели и библиотеки.", flush=True)
+            install(report=False)
+        run("/usr/bin/open", "-n", "-W", "-a", app, "--args", "start")
+
+
+def status():
+    info = job_info()
+    print("LaunchAgent:", next((s.strip() for s in info.stdout.splitlines() if "state =" in s),
+                              "не загружен"), flush=True)
+    if binary.exists():
+        run(binary, "profile")
+    print("Журнал:", log)
+
+
+def stop():
+    if not binary.exists():
+        sys.exit("Сначала установите Telegram Guard.")
+    run(binary, "authorize-stop")
+    run("/bin/launchctl", "disable", job)
+    if not job_info().returncode:
+        run("/bin/launchctl", "bootout", job)
+
+
+def uninstall():
+    if binary.exists():
+        run(binary, "authorize-stop")
+    if not job_info().returncode:
+        run("/bin/launchctl", "bootout", job)
+    if binary.exists():
+        run(binary, "delete-key")
+    for path in [plist, log]:
+        path.unlink(missing_ok=True)
+    for path in [photos, root]:
+        if path.exists():
+            shutil.rmtree(path)
+    print("Служба, установленное приложение, профиль, журнал и снимки удалены.")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1:]
+    if cmd == ["start"]:
+        start()
+    elif cmd == ["install"]:
+        install()
+    elif cmd == ["build"]:
+        prepare()
+    elif cmd == ["status"]:
+        status()
+    elif cmd == ["stop"]:
+        stop()
+    elif cmd == ["uninstall"]:
+        uninstall()
+    elif cmd == ["enroll"]:
+        if not binary.exists():
+            sys.exit("Сначала выполните ./guard install")
+        run("/usr/bin/open", "-n", "-W", "-a", app, "--args", "enroll")
+        status()
+    else:
+        sys.exit("Использование: ./guard start | install | enroll | status | stop | uninstall")

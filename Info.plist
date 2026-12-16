@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.telegram-guard</string>
+<key>CFBundleName</key><string>Telegram Guard</string>
+<key>CFBundleDisplayName</key><string>Telegram Guard</string>
+<key>CFBundleExecutable</key><string>TelegramGuard</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>UIDesignRequiresCompatibility</key><true/>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSUIElement</key><true/>
+<key>NSCameraUsageDescription</key><string>Локальная регистрация и проверка лица для открытия Telegram.</string>
+<key>NSFaceIDUsageDescription</key><string>Подтверждение владельца для доступа к Telegram.</string>
+</dict></plist>
